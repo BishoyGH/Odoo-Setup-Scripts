@@ -94,9 +94,9 @@ Progress tracker for the plan in [docs/PLAN.md](docs/PLAN.md).
 - [x] Production service starts at boot without delay (was "delayed start", about 2 minutes later)
 - [x] Windows end-to-end run passes on a real Windows runner; service start to login page measured at about 3 s (4 vCPU, 16 GB, SSD, warm cache)
 - [ ] Measure boot-to-login-page time on a 4 GB HDD and an 8 GB SSD PC, document it
-- [ ] Set Windows Update active hours to business hours so updates never reboot mid-day
-- [ ] Optional reseller package: one ZIP + answers file, runs with no questions
-- [ ] Health check task: if Odoo stops answering, restart the service and log it
+- [x] Set Windows Update active hours to business hours so updates never reboot mid-day
+- [x] Optional reseller package: one ZIP + answers file, runs with no questions
+- [x] Health check task: if Odoo stops answering, restart the service and log it
 
 ## Phase 11: Egyptian market depth
 - [ ] Bilingual (Arabic/English) installer prompts
