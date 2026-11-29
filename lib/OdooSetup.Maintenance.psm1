@@ -43,6 +43,18 @@ function Show-OdooStatus {
         if ($d) { Write-KeyValue ('Free on ' + $drive) ('{0} GB' -f [Math]::Round($d.FreeSpace / 1GB, 1)) }
     }
     else { Write-KeyValue 'Backups' 'disabled' }
+    $health = 'off'
+    if (Get-ScheduledTask -TaskName (Get-HealthTaskName) -ErrorAction SilentlyContinue) {
+        $health = 'every 5 minutes'
+        $hs = Join-Path $Paths.Logs 'health-check.json'
+        if (Test-Path $hs) {
+            $h = Get-Content -Raw $hs | ConvertFrom-Json
+            $health += (', last result "{0}"' -f $h.LastResult)
+            $n = @($h.Restarts | Where-Object { $_ }).Count
+            if ($n -gt 0) { $health += (', {0} restart(s) in the last hour' -f $n) }
+        }
+    }
+    Write-KeyValue 'Health check' $health
 }
 
 function Select-BackupFolder {
@@ -125,6 +137,7 @@ function Invoke-OdooRestore {
 
     $tmp = Join-Path $Paths.Root ('_restore_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
     $odooSvc = Get-OdooServiceName
+    Suspend-HealthCheck -Paths $Paths -Reason 'restore'
     try {
         Write-Info 'Extracting backup...'
         Expand-Zip -Path $ZipPath -Destination $tmp
@@ -170,6 +183,7 @@ function Invoke-OdooRestore {
         if (Get-Service -Name $odooSvc -ErrorAction SilentlyContinue) {
             Start-ServiceSafe -Name $odooSvc
         }
+        Resume-HealthCheck -Paths $Paths
     }
     return $TargetDb
 }
@@ -185,7 +199,8 @@ function Invoke-OdooUninstall {
     $exe = Join-Path $Paths.Tools 'odoo-service.exe'
     if (Get-Service -Name (Get-OdooServiceName) -ErrorAction SilentlyContinue) {
         Stop-ServiceSafe -Name (Get-OdooServiceName)
-        if (Test-Path $exe) { & $exe uninstall | Out-Null } else { & sc.exe delete (Get-OdooServiceName) | Out-Null }
+        if (Test-Path $exe) { Invoke-Tool -FilePath $exe -ArgumentList @('uninstall') | Out-Null }
+        else { Invoke-Tool -FilePath 'sc.exe' -ArgumentList @('delete', (Get-OdooServiceName)) | Out-Null }
         Write-Ok 'Odoo service removed'
     }
     if (Get-Service -Name (Get-PgServiceName) -ErrorAction SilentlyContinue) {
@@ -194,6 +209,8 @@ function Invoke-OdooUninstall {
         Write-Ok 'PostgreSQL service removed'
     }
     Unregister-BackupTask; Write-Ok 'Backup task removed'
+    Unregister-HealthCheckTask; Write-Ok 'Health check task removed'
+    Remove-WindowsUpdateActiveHours
     Remove-OdooFirewallRule; Write-Ok 'Firewall rule removed'
     Remove-OdooShortcut
     if (Set-DefenderExclusions -Paths $Paths -Remove) { Write-Ok 'Defender exclusions removed' }
@@ -205,7 +222,8 @@ function Invoke-OdooUninstall {
 
     if (Read-YesNo -Prompt ('Remove program files (Python, PostgreSQL, Odoo source) from {0}?' -f $Paths.Root) -Default $true) {
         $pyInstaller = Get-ChildItem $Paths.Downloads -Filter 'python-*-amd64.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($pyInstaller) {
+        # An unpacked (NuGet) copy has no uninstaller; running the python.org one would remove another Python.
+        if ($pyInstaller -and -not (Test-Path (Join-Path $Paths.Python 'odoo-setup-nuget.txt'))) {
             Write-Info 'Uninstalling private Python...'
             try { Invoke-Native -FilePath $pyInstaller.FullName -ArgumentList @('/uninstall', '/quiet') -SuccessCodes @(0, 3010, 1605) | Out-Null }
             catch { Write-Warn 'Python uninstaller reported an error; removing files directly.' }
