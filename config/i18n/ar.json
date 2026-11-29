@@ -1,9 +1,14 @@
 {
   "_comment": "Arabic installer text. Keys are the exact English strings used in the PowerShell code; {0} placeholders must stay. Missing keys fall back to English.",
   "_language_name": "العربية (Arabic)",
-  "_yes": ["نعم", "ن"],
-  "_no": ["لا", "ل"],
-
+  "_yes": [
+    "نعم",
+    "ن"
+  ],
+  "_no": [
+    "لا",
+    "ل"
+  ],
   "What would you like to do?": "ماذا تريد أن تفعل؟",
   "Install Odoo": "تثبيت أودو",
   "Status": "الحالة",
@@ -13,7 +18,6 @@
   "Uninstall": "إلغاء التثبيت",
   "Exit": "خروج",
   "Press Enter to continue...": "اضغط Enter للمتابعة...",
-
   "Choose 1-{0}": "اختر من 1 إلى {0}",
   "Invalid value, please try again.": "قيمة غير صحيحة، حاول مرة أخرى.",
   "Please answer y or n.": "من فضلك أجب بـ y (نعم) أو n (لا).",
@@ -22,7 +26,6 @@
   "Repeat password": "أعد كتابة كلمة المرور",
   "Passwords do not match.": "كلمتا المرور غير متطابقتين.",
   "Use at least {0} characters.": "استخدم {0} أحرف على الأقل.",
-
   "Setup questions": "أسئلة الإعداد",
   "Press Enter to accept the value in [brackets].": "اضغط Enter لقبول القيمة الموجودة بين [الأقواس].",
   "What kind of installation is this?": "ما نوع هذا التثبيت؟",
@@ -59,7 +62,6 @@
   "Resume it with the same answers?": "استكمال التثبيت بنفس الإجابات؟",
   "Start the installation?": "بدء التثبيت؟",
   "Open Odoo now?": "فتح أودو الآن؟",
-
   "Invoicing & Accounting (Egyptian chart of accounts)": "الفواتير والمحاسبة (دليل الحسابات المصري)",
   "Sales": "المبيعات",
   "Purchase": "المشتريات",
@@ -76,7 +78,6 @@
   "Fixed assets & depreciation": "الأصول الثابتة والإهلاك",
   "Payroll with Egyptian rules: social insurance, salary tax, Martyrs Fund": "الرواتب بالقواعد المصرية: التأمينات الاجتماعية، ضريبة كسب العمل، صندوق الشهداء",
   "Environment ribbon (shows DEV banner)": "شريط البيئة (يعرض علامة DEV)",
-
   "Summary": "الملخص",
   "Mode": "النوع",
   "Production": "تشغيل فعلي",
@@ -93,7 +94,6 @@
   "Backups": "النسخ الاحتياطي",
   "disabled": "غير مفعل",
   "{0} daily at {1}, keep {2} days": "{0} يوميا الساعة {1}، الاحتفاظ {2} يوما",
-
   "Checking this PC": "فحص هذا الجهاز",
   "Installing": "جاري التثبيت",
   "Repairing": "جاري الإصلاح",
@@ -105,7 +105,15 @@
   "All credentials": "كل بيانات الدخول",
   "Daily control": "التحكم اليومي",
   "Write down the password above and keep CREDENTIALS.txt safe.": "اكتب كلمة المرور أعلاه واحتفظ بملف CREDENTIALS.txt في مكان آمن.",
-
   "ETA e-invoicing: the ePass2003 USB token driver (eps2003csp11.dll) is not installed.": "الفاتورة الإلكترونية: تعريف التوكن ePass2003 (eps2003csp11.dll) غير مثبت.",
-  "Odoo installs fine without it, but invoices cannot be signed. See docs\\ETA-EINVOICING.md.": "سيتم تثبيت أودو بدونه، لكن لن يمكن توقيع الفواتير. راجع docs\\ETA-EINVOICING.md."
+  "Odoo installs fine without it, but invoices cannot be signed. See docs\\ETA-EINVOICING.md.": "سيتم تثبيت أودو بدونه، لكن لن يمكن توقيع الفواتير. راجع docs\\ETA-EINVOICING.md.",
+  "Also copy every backup to a second drive?": "نسخ كل نسخة احتياطية إلى قرص ثان أيضا؟",
+  "Stop Windows Update from restarting this PC during business hours?": "منع تحديث ويندوز من إعادة تشغيل الجهاز أثناء ساعات العمل؟",
+  "Business day starts at hour (0-23)": "يبدأ يوم العمل في الساعة (0-23)",
+  "Business day ends at hour (0-23)": "ينتهي يوم العمل في الساعة (0-23)",
+  "Check Odoo every 5 minutes and restart it if it stops answering?": "فحص أودو كل 5 دقائق وإعادة تشغيله إذا توقف عن الاستجابة؟",
+  "Second copy": "النسخة الثانية",
+  "Test-restore": "اختبار الاسترجاع",
+  "Windows Update": "تحديث ويندوز",
+  "Health check": "فحص الحالة"
 }

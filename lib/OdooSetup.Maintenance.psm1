@@ -23,17 +23,38 @@ function Show-OdooStatus {
     Write-KeyValue 'Web' ('{0}  {1}' -f $url, $(if ($ok) { '(responding)' } else { '(not responding)' }))
     if ($Settings.Backup -and $Settings.Backup.Enabled) {
         Write-KeyValue 'Backups' ('{0} daily at {1}, keep {2} days' -f $Settings.Backup.Dir, $Settings.Backup.Time, $Settings.Backup.RetentionDays)
+        $copyDir = [string](Get-SettingValue $Settings.Backup 'CopyDir' '')
+        $testDays = [int](Get-SettingValue $Settings.Backup 'TestRestoreDays' 7)
+        Write-KeyValue 'Second copy' $(if ($copyDir) { $copyDir } else { 'none' })
+        $status = $null
         $last = Join-Path $Paths.Logs 'last-backup.json'
-        if (Test-Path $last) {
-            $b = Get-Content -Raw $last | ConvertFrom-Json
-            Write-KeyValue 'Last backup' ('{0} ({1} MB)' -f $b.LastSuccess, $b.SizeMB)
-        }
+        if (Test-Path $last) { $status = Get-Content -Raw $last -Encoding UTF8 | ConvertFrom-Json }
+        $lastOk = Get-SettingValue $status 'LastSuccess'
+        if ($lastOk) { Write-KeyValue 'Last backup' ('{0} ({1} MB)' -f $lastOk, (Get-SettingValue $status 'SizeMB')) }
         else { Write-KeyValue 'Last backup' 'none yet' }
+        $tr = Get-SettingValue $status 'TestRestore'
+        $trRun = Get-SettingValue $tr 'LastRun'
+        if ($trRun) { Write-KeyValue 'Last test-restore' ('{0} ({1})' -f $trRun, $(if (Get-SettingValue $tr 'Ok' $false) { 'passed' } else { 'FAILED' })) }
+        $health = Get-BackupHealth -Status $status -CopyConfigured ([bool]$copyDir) -TestRestoreDays $testDays
+        if ($health.Level -eq 'OK') { Write-Ok 'Backups are healthy' }
+        else { foreach ($m in $health.Messages) { if ($health.Level -eq 'Error') { Write-Fail $m } else { Write-Warn $m } } }
         $drive = Split-Path $Settings.Backup.Dir -Qualifier
         $d = Get-CimInstance Win32_LogicalDisk -Filter ("DeviceID='{0}'" -f $drive) -ErrorAction SilentlyContinue
         if ($d) { Write-KeyValue ('Free on ' + $drive) ('{0} GB' -f [Math]::Round($d.FreeSpace / 1GB, 1)) }
     }
     else { Write-KeyValue 'Backups' 'disabled' }
+    $health = 'off'
+    if (Get-ScheduledTask -TaskName (Get-HealthTaskName) -ErrorAction SilentlyContinue) {
+        $health = 'every 5 minutes'
+        $hs = Join-Path $Paths.Logs 'health-check.json'
+        if (Test-Path $hs) {
+            $h = Get-Content -Raw $hs | ConvertFrom-Json
+            $health += (', last result "{0}"' -f $h.LastResult)
+            $n = @($h.Restarts | Where-Object { $_ }).Count
+            if ($n -gt 0) { $health += (', {0} restart(s) in the last hour' -f $n) }
+        }
+    }
+    Write-KeyValue 'Health check' $health
 }
 
 function Select-BackupFolder {
@@ -55,6 +76,34 @@ function Select-BackupFolder {
     $suggested = $drives[$i].Letter + '\OdooBackups'
     if ($Default -and ($Default.StartsWith($drives[$i].Letter))) { $suggested = $Default }
     return (Read-Value -Prompt 'Backup folder' -Default $suggested -Validate { param($v) $v -match '^[A-Za-z]:\\' })
+}
+
+function Select-BackupCopyFolder {
+    <#
+      Picks the folder for the second copy: USB drives and other partitions,
+      never the drive that already holds the main backups.
+    #>
+    [CmdletBinding()]
+    param([string]$PrimaryDir = '')
+    $primary = ''
+    if ($PrimaryDir) { $primary = Split-Path $PrimaryDir -Qualifier }
+    $drives = @(Get-CimInstance -ClassName Win32_LogicalDisk -Filter 'DriveType=2 OR DriveType=3' |
+            Where-Object { $_.DeviceID -ne $primary -and $_.Size } |
+            Sort-Object -Property @{ Expression = { $_.DriveType -ne 2 } }, DeviceID)
+    if ($drives.Count -eq 0) {
+        Write-Warn 'No other drive found. Plug in a USB drive and run Repair later to add a second copy.'
+        return ''
+    }
+    $labels = foreach ($d in $drives) {
+        $kind = $(if ($d.DriveType -eq 2) { 'USB / removable' } else { 'fixed disk' })
+        if ($d.DeviceID -eq $env:SystemDrive) { $kind += ', Windows drive' }
+        '{0}  {1,-14} {2,7} GB free  ({3})' -f $d.DeviceID, ('"' + $d.VolumeName + '"'), [Math]::Round($d.FreeSpace / 1GB, 1), $kind
+    }
+    $i = Read-Choice -Prompt 'Where should the second copy go?' -Options $labels -DefaultIndex 0
+    if ($drives[$i].DriveType -eq 2) {
+        Write-Info 'Keep the USB drive plugged in at backup time. If it is missing, you will see a warning on the desktop.'
+    }
+    return (Read-Value -Prompt 'Second-copy folder' -Default ($drives[$i].DeviceID + '\OdooBackups') -Validate { param($v) $v -match '^[A-Za-z]:\\' })
 }
 
 function Invoke-OdooRestore {
@@ -88,6 +137,7 @@ function Invoke-OdooRestore {
 
     $tmp = Join-Path $Paths.Root ('_restore_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
     $odooSvc = Get-OdooServiceName
+    Suspend-HealthCheck -Paths $Paths -Reason 'restore'
     try {
         Write-Info 'Extracting backup...'
         Expand-Zip -Path $ZipPath -Destination $tmp
@@ -133,6 +183,7 @@ function Invoke-OdooRestore {
         if (Get-Service -Name $odooSvc -ErrorAction SilentlyContinue) {
             Start-ServiceSafe -Name $odooSvc
         }
+        Resume-HealthCheck -Paths $Paths
     }
     return $TargetDb
 }
@@ -148,7 +199,8 @@ function Invoke-OdooUninstall {
     $exe = Join-Path $Paths.Tools 'odoo-service.exe'
     if (Get-Service -Name (Get-OdooServiceName) -ErrorAction SilentlyContinue) {
         Stop-ServiceSafe -Name (Get-OdooServiceName)
-        if (Test-Path $exe) { & $exe uninstall | Out-Null } else { & sc.exe delete (Get-OdooServiceName) | Out-Null }
+        if (Test-Path $exe) { Invoke-Tool -FilePath $exe -ArgumentList @('uninstall') | Out-Null }
+        else { Invoke-Tool -FilePath 'sc.exe' -ArgumentList @('delete', (Get-OdooServiceName)) | Out-Null }
         Write-Ok 'Odoo service removed'
     }
     if (Get-Service -Name (Get-PgServiceName) -ErrorAction SilentlyContinue) {
@@ -157,6 +209,8 @@ function Invoke-OdooUninstall {
         Write-Ok 'PostgreSQL service removed'
     }
     Unregister-BackupTask; Write-Ok 'Backup task removed'
+    Unregister-HealthCheckTask; Write-Ok 'Health check task removed'
+    Remove-WindowsUpdateActiveHours
     Remove-OdooFirewallRule; Write-Ok 'Firewall rule removed'
     Remove-OdooShortcut
     if (Set-DefenderExclusions -Paths $Paths -Remove) { Write-Ok 'Defender exclusions removed' }
@@ -168,7 +222,8 @@ function Invoke-OdooUninstall {
 
     if (Read-YesNo -Prompt ('Remove program files (Python, PostgreSQL, Odoo source) from {0}?' -f $Paths.Root) -Default $true) {
         $pyInstaller = Get-ChildItem $Paths.Downloads -Filter 'python-*-amd64.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($pyInstaller) {
+        # An unpacked (NuGet) copy has no uninstaller; running the python.org one would remove another Python.
+        if ($pyInstaller -and -not (Test-Path (Join-Path $Paths.Python 'odoo-setup-nuget.txt'))) {
             Write-Info 'Uninstalling private Python...'
             try { Invoke-Native -FilePath $pyInstaller.FullName -ArgumentList @('/uninstall', '/quiet') -SuccessCodes @(0, 3010, 1605) | Out-Null }
             catch { Write-Warn 'Python uninstaller reported an error; removing files directly.' }

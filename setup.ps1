@@ -7,7 +7,7 @@
   Double-click install.cmd, or run from an elevated PowerShell:
     powershell -ExecutionPolicy Bypass -File .\setup.ps1
 
-  Actions: Install (default menu), Repair, Backup, Restore, Status, Uninstall.
+  Actions: Install (default menu), Update, Repair, Backup, Restore, Status, Uninstall.
   Unattended: .\setup.ps1 -Action Install -ConfigFile .\config\answers.example.psd1
 
 .PARAMETER Action
@@ -17,7 +17,7 @@
   A .psd1 answers file (see config\answers.example.psd1). Implies no prompts.
 
 .PARAMETER Root
-  Installation folder for Repair/Backup/Restore/Status/Uninstall when it is not C:\Odoo.
+  Installation folder for Update/Repair/Backup/Restore/Status/Uninstall when it is not C:\Odoo.
 
 .PARAMETER Language
   Installer language: 'en' (English) or 'ar' (Arabic, with the English text underneath).
@@ -25,7 +25,7 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('Menu', 'Install', 'Repair', 'Backup', 'Restore', 'Status', 'Uninstall')]
+    [ValidateSet('Menu', 'Install', 'Update', 'Repair', 'Backup', 'Restore', 'Status', 'Uninstall')]
     [string]$Action = 'Menu',
     [string]$ConfigFile = '',
     [string]$Root = 'C:\Odoo',
@@ -41,6 +41,7 @@ $here = $PSScriptRoot
 $script:InstallRoot = $Root
 Import-Module (Join-Path $here 'lib\OdooSetup.Maintenance.psm1') -Force -DisableNameChecking
 Import-Module (Join-Path $here 'lib\OdooSetup.Egypt.psm1') -Force -DisableNameChecking
+Import-Module (Join-Path $here 'lib\OdooSetup.Update.psm1') -Force -DisableNameChecking
 
 $script:Components = Import-PowerShellDataFile (Join-Path $here 'config\components.psd1')
 $script:Catalog = Import-PowerShellDataFile (Join-Path $here 'config\addons.psd1')
@@ -69,7 +70,9 @@ function Get-DefaultSettings {
         Defender       = $true
         DisableSleep   = $true
         MakeNetworkPrivate = $false
-        Backup         = [ordered]@{ Enabled = $false; Dir = ''; Time = '22:00'; RetentionDays = 14 }
+        Backup         = [ordered]@{ Enabled = $false; Dir = ''; Time = '22:00'; RetentionDays = 14; CopyDir = ''; TestRestoreDays = 7 }
+        ActiveHours    = [ordered]@{ Enabled = $true; Start = 8; End = 23 }   # production: no update restarts 08:00-23:00
+        HealthCheck    = $true                                                # production: restart Odoo if it stops answering
     }
 }
 
@@ -134,9 +137,24 @@ function Read-InstallSettings {
             $s.Backup.Time = Read-Value -Prompt 'Daily backup time (24h, HH:mm). If the PC is off it runs at next start' -Default $s.Backup.Time `
                 -Validate { param($v) $v -match '^([01]\d|2[0-3]):[0-5]\d$' }
             $s.Backup.RetentionDays = [int](Read-Value -Prompt 'Keep backups for how many days?' -Default '14' -Validate { param($v) $v -match '^\d+$' -and [int]$v -ge 1 -and [int]$v -le 3650 })
+            Write-Host '   A second copy on a USB drive or another disk survives a failed disk, theft or ransomware on this one.' -ForegroundColor Gray
+            if (Read-YesNo -Prompt 'Also copy every backup to a second drive?' -Default $true) {
+                $s.Backup.CopyDir = Select-BackupCopyFolder -PrimaryDir $s.Backup.Dir
+            }
         }
         $s.Defender = Read-YesNo -Prompt 'Add Windows Defender exclusions for the database and attachments (faster)?' -Default $true
         $s.DisableSleep = Read-YesNo -Prompt 'Prevent this PC from sleeping while plugged in (needed for a server)?' -Default $true
+        $s.ActiveHours.Enabled = Read-YesNo -Prompt 'Stop Windows Update from restarting this PC during business hours?' -Default $true
+        if ($s.ActiveHours.Enabled) {
+            $hourOk = { param($v) $v -match '^\d{1,2}$' -and [int]$v -le 23 }
+            do {
+                $s.ActiveHours.Start = [int](Read-Value -Prompt 'Business day starts at hour (0-23)' -Default ([string]$s.ActiveHours.Start) -Validate $hourOk)
+                $s.ActiveHours.End = [int](Read-Value -Prompt 'Business day ends at hour (0-23)' -Default ([string]$s.ActiveHours.End) -Validate $hourOk)
+                $okHours = Test-ActiveHours -Start $s.ActiveHours.Start -End $s.ActiveHours.End
+                if (-not $okHours) { Write-Warn 'Windows allows at most 18 business hours, so updates can still install at night.' }
+            } until ($okHours)
+        }
+        $s.HealthCheck = Read-YesNo -Prompt 'Check Odoo every 5 minutes and restart it if it stops answering?' -Default $true
         $public = @(Get-NetConnectionProfile -ErrorAction SilentlyContinue | Where-Object { $_.NetworkCategory -eq 'Public' })
         if ($public.Count -gt 0) {
             $s.MakeNetworkPrivate = Read-YesNo -Prompt (Get-UiText 'Network "{0}" is Public, which blocks other PCs. Switch it to Private?' $public[0].Name) -Default $true
@@ -172,6 +190,14 @@ function Show-Summary {
         $b = Get-UiText 'disabled'
         if ($S.Backup.Enabled) { $b = Get-UiText '{0} daily at {1}, keep {2} days' $S.Backup.Dir $S.Backup.Time $S.Backup.RetentionDays }
         Write-KeyValue 'Backups' $b
+        if ($S.Backup.Enabled) {
+            Write-KeyValue 'Second copy' $(if ($S.Backup.CopyDir) { $S.Backup.CopyDir } else { 'none' })
+            Write-KeyValue 'Test-restore' $(if ($S.Backup.TestRestoreDays -gt 0) { 'every {0} days' -f $S.Backup.TestRestoreDays } else { 'off' })
+        }
+        $wu = 'not changed'
+        if ($S.ActiveHours.Enabled) { $wu = 'no restarts {0:00}:00-{1:00}:00' -f [int]$S.ActiveHours.Start, [int]$S.ActiveHours.End }
+        Write-KeyValue 'Windows Update' $wu
+        Write-KeyValue 'Health check' $(if ($S.HealthCheck) { 'every 5 minutes, restarts Odoo if needed' } else { 'off' })
     }
 }
 
@@ -206,6 +232,7 @@ function Invoke-Install {
     New-Item -ItemType Directory -Path $P.Root, $P.Logs, $P.Downloads, $P.Conf -Force | Out-Null
     $log = Start-SetupLog -LogDir $P.Logs -Prefix $(if ($Repair) { 'repair' } else { 'install' })
     Initialize-State -Path $P.State
+    Suspend-HealthCheck -Paths $P -Reason 'setup'   # the health check must not restart Odoo mid-install
     try {
         Write-Section 'Checking this PC'
         $problems = @(Test-Prerequisites -Paths $P)
@@ -269,7 +296,7 @@ function Invoke-Install {
             Install-OdooModules -Paths $P -Settings $S -Modules $sel.Modules
         }
         Invoke-SetupStep -Id 'service' -Title 'Odoo Windows service' -Run { Install-OdooService -Paths $P -Settings $S -Components $C }
-        Invoke-SetupStep -Id 'os' -Title 'Firewall, backups, Defender, power, shortcut' -Run {
+        Invoke-SetupStep -Id 'os' -Title 'Firewall, backups, updates, health check, Defender, power, shortcut' -Run {
             if ($isProd) {
                 if ($S.MakeNetworkPrivate) {
                     Get-NetConnectionProfile | Where-Object { $_.NetworkCategory -eq 'Public' } | Set-NetConnectionProfile -NetworkCategory Private
@@ -284,8 +311,27 @@ function Invoke-Install {
                 Protect-Folder -Path $S.Backup.Dir
                 Register-BackupTask -Paths $P -Time $S.Backup.Time
                 Write-Ok ('Daily backup at {0} to {1}' -f $S.Backup.Time, $S.Backup.Dir)
+                if ($S.Backup.CopyDir) {
+                    if (Test-Path ((Split-Path $S.Backup.CopyDir -Qualifier) + '\')) {
+                        New-Item -ItemType Directory -Path $S.Backup.CopyDir -Force | Out-Null
+                        try { Protect-Folder -Path $S.Backup.CopyDir }
+                        catch { Write-Warn 'Could not restrict access to the second-copy folder (FAT/exFAT drives have no permissions).' }
+                        Write-Ok ('Second copy of every backup to {0}' -f $S.Backup.CopyDir)
+                    }
+                    else { Write-Warn ('Second-copy drive {0} is not connected; plug it in before the next backup.' -f (Split-Path $S.Backup.CopyDir -Qualifier)) }
+                }
             }
             else { Unregister-BackupTask }
+            if ($isProd -and $S.ActiveHours.Enabled) {
+                Set-WindowsUpdateActiveHours -Start ([int]$S.ActiveHours.Start) -End ([int]$S.ActiveHours.End)
+                Write-Ok ('Windows Update will not restart this PC between {0:00}:00 and {1:00}:00' -f [int]$S.ActiveHours.Start, [int]$S.ActiveHours.End)
+            }
+            else { Remove-WindowsUpdateActiveHours }
+            if ($isProd -and $S.HealthCheck) {
+                Register-HealthCheckTask -Paths $P
+                Write-Ok 'Health check every 5 minutes (log: logs\health-check.log)'
+            }
+            else { Unregister-HealthCheckTask }
             if ($S.Defender) { if (Set-DefenderExclusions -Paths $P) { Write-Ok 'Defender exclusions added' } }
             $lnk = New-OdooShortcut -Port $S.HttpPort
             Write-Ok ('Desktop shortcut: {0}' -f $lnk)
@@ -302,7 +348,7 @@ function Invoke-Install {
         Write-Host '   Fix the problem and run setup again: finished steps are skipped automatically.' -ForegroundColor Yellow
         throw
     }
-    finally { Stop-SetupLog }
+    finally { Resume-HealthCheck -Paths $P; Stop-SetupLog }
 }
 
 function Show-Finish {
@@ -360,6 +406,10 @@ function Invoke-Action {
             if (-not $script:Unattended -and -not (Read-YesNo -Prompt 'Start the installation?' -Default $true)) { return }
             Invoke-Install -S $s
         }
+        'Update' {
+            $ctx = Get-InstalledContext $script:InstallRoot
+            Invoke-OdooUpdate -Paths $ctx.P -Settings $ctx.S -Secrets $ctx.X -Components $script:Components -NoPrompt:($Action -ne 'Menu')
+        }
         'Repair' {
             $ctx = Get-InstalledContext $script:InstallRoot
             $s = Get-DefaultSettings; Merge-Settings -Base $s -Override $ctx.S
@@ -411,9 +461,10 @@ if ($Action -ne 'Menu') {
 
 while ($true) {
     $choice = Read-Choice -Prompt 'What would you like to do?' -Options @(
-        'Install Odoo', 'Status', 'Back up now', 'Restore from a backup', 'Repair installation', 'Uninstall', 'Exit'
+        'Install Odoo', 'Status', 'Update Odoo (bug fixes, with backup and rollback)', 'Back up now', 'Restore from a backup',
+        'Repair installation', 'Uninstall', 'Exit'
     ) -DefaultIndex 0
-    $name = @('Install', 'Status', 'Backup', 'Restore', 'Repair', 'Uninstall', 'Exit')[$choice]
+    $name = @('Install', 'Status', 'Update', 'Backup', 'Restore', 'Repair', 'Uninstall', 'Exit')[$choice]
     if ($name -eq 'Exit') { break }
     try { Invoke-Action $name } catch { Write-Fail $_.Exception.Message }
     Wait-AnyKey

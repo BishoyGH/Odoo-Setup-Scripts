@@ -229,6 +229,131 @@ function Select-BackupsToPrune {
     return @($sorted | Select-Object -Skip $KeepMinimum | Where-Object { $_.LastWriteTime -lt $cutoff })
 }
 
+function Get-SettingValue {
+    <#
+      Reads a property from settings.json output (PSCustomObject or hashtable)
+      and returns Default when it is missing, so settings written by an older
+      version still work under StrictMode.
+    #>
+    [CmdletBinding()]
+    param([AllowNull()]$Object, [Parameter(Mandatory)][string]$Name, $Default = $null)
+    if ($null -eq $Object) { return $Default }
+    if ($Object -is [System.Collections.IDictionary]) {
+        if ($Object.Contains($Name) -and $null -ne $Object[$Name]) { return $Object[$Name] }
+        return $Default
+    }
+    $p = $Object.PSObject.Properties[$Name]
+    if ($p -and $null -ne $p.Value) { return $p.Value }
+    return $Default
+}
+
+function ConvertTo-NullableDate {
+    [CmdletBinding()]
+    param([AllowNull()]$Value)
+    if ($null -eq $Value -or [string]$Value -eq '') { return $null }
+    if ($Value -is [datetime]) { return $Value }
+    return [datetime]::Parse([string]$Value, [Globalization.CultureInfo]::InvariantCulture)
+}
+
+function Get-TestRestoreDbName {
+    <# Throwaway database used by the weekly test-restore. #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$DbName)
+    $name = $DbName + '_restore_test'
+    if ($name.Length -gt 63) { $name = $DbName.Substring(0, 63 - 13) + '_restore_test' }
+    return $name
+}
+
+function Test-TestRestoreDue {
+    <#
+      True when the weekly test-restore should run now: never run, last run
+      failed (retry on the next backup), or the interval has passed. Twelve
+      hours of slack so a daily backup a few minutes early does not skip a day.
+    #>
+    [CmdletBinding()]
+    param(
+        [AllowNull()]$LastRun,
+        [bool]$LastRunOk = $true,
+        [int]$IntervalDays = 7,
+        [datetime]$Now = (Get-Date)
+    )
+    if ($IntervalDays -le 0) { return $false }
+    $last = ConvertTo-NullableDate $LastRun
+    if ($null -eq $last -or -not $LastRunOk) { return $true }
+    return ($Now -ge $last.AddDays($IntervalDays).AddHours(-12))
+}
+
+function Get-BackupHealth {
+    <#
+      Turns the backup status file (logs\last-backup.json) into a verdict.
+      Level: OK, Unknown (no backup has run yet), Warning or Error.
+      Messages explain every problem in plain words for Status and the
+      desktop warning.
+    #>
+    [CmdletBinding()]
+    param(
+        [AllowNull()]$Status,
+        [datetime]$Now = (Get-Date),
+        [int]$MaxAgeHours = 48,
+        [bool]$CopyConfigured = $false,
+        [int]$TestRestoreDays = 7
+    )
+    if ($null -eq $Status) {
+        return [pscustomobject]@{ Level = 'Unknown'; Messages = @('No backup has run yet.') }
+    }
+    $errors = New-Object System.Collections.Generic.List[string]
+    $warnings = New-Object System.Collections.Generic.List[string]
+
+    $lastOk = ConvertTo-NullableDate (Get-SettingValue $Status 'LastSuccess')
+    $lastErrAt = ConvertTo-NullableDate (Get-SettingValue $Status 'LastErrorAt')
+    $lastErr = [string](Get-SettingValue $Status 'LastError' '')
+
+    if ($null -eq $lastOk) {
+        $errors.Add('No backup has ever succeeded.')
+    }
+    elseif (($Now - $lastOk).TotalHours -gt $MaxAgeHours) {
+        $errors.Add(('The last good backup is {0} days old ({1}).' -f [Math]::Floor(($Now - $lastOk).TotalDays), $lastOk.ToString('yyyy-MM-dd HH:mm')))
+    }
+    if ($lastErrAt -and ($null -eq $lastOk -or $lastErrAt -gt $lastOk)) {
+        $errors.Add(('The last backup failed on {0}: {1}' -f $lastErrAt.ToString('yyyy-MM-dd HH:mm'), $lastErr))
+    }
+
+    if ($CopyConfigured -and $lastOk) {
+        $copy = Get-SettingValue $Status 'Copy'
+        $copyOk = ConvertTo-NullableDate (Get-SettingValue $copy 'LastSuccess')
+        $copyErrAt = ConvertTo-NullableDate (Get-SettingValue $copy 'LastErrorAt')
+        $copyErr = [string](Get-SettingValue $copy 'LastError' '')
+        if ($copyErrAt -and ($null -eq $copyOk -or $copyErrAt -gt $copyOk)) {
+            $warnings.Add(('The second copy failed on {0}: {1}' -f $copyErrAt.ToString('yyyy-MM-dd HH:mm'), $copyErr))
+        }
+        elseif ($null -eq $copyOk) {
+            $warnings.Add('No second copy has been made yet.')
+        }
+        elseif (($Now - $copyOk).TotalHours -gt $MaxAgeHours) {
+            $warnings.Add(('The second copy is {0} days old.' -f [Math]::Floor(($Now - $copyOk).TotalDays)))
+        }
+    }
+
+    if ($TestRestoreDays -gt 0) {
+        $tr = Get-SettingValue $Status 'TestRestore'
+        $trRun = ConvertTo-NullableDate (Get-SettingValue $tr 'LastRun')
+        $trOk = [bool](Get-SettingValue $tr 'Ok' $false)
+        if ($trRun -and -not $trOk) {
+            $errors.Add(('The test-restore on {0} failed: {1}' -f $trRun.ToString('yyyy-MM-dd HH:mm'), [string](Get-SettingValue $tr 'Message' '')))
+        }
+        elseif ($trRun -and ($Now - $trRun).TotalDays -gt (2 * $TestRestoreDays)) {
+            $warnings.Add(('No test-restore for {0} days.' -f [Math]::Floor(($Now - $trRun).TotalDays)))
+        }
+        $trWarn = [string](Get-SettingValue $tr 'Warning' '')
+        if ($trRun -and $trOk -and $trWarn) { $warnings.Add($trWarn) }
+    }
+
+    $level = 'OK'
+    if ($warnings.Count -gt 0) { $level = 'Warning' }
+    if ($errors.Count -gt 0) { $level = 'Error' }
+    return [pscustomobject]@{ Level = $level; Messages = @($errors) + @($warnings) }
+}
+
 function Test-DatabaseName {
     [CmdletBinding()]
     param([AllowEmptyString()][string]$Name)
@@ -264,6 +389,136 @@ function Get-OdooServiceArguments {
     $cmd = '"{0}" -c "{1}"' -f $OdooBin, $ConfigFile
     if ($Mode -eq 'dev') { $cmd += ' --dev=reload,xml' }
     return $cmd
+}
+
+function Get-ActiveHoursSpan {
+    <# Hours from Start to End on a 24-hour clock; End may be past midnight (22 -> 6 is 8 hours). #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][int]$Start, [Parameter(Mandatory)][int]$End)
+    return ((($End - $Start) % 24) + 24) % 24
+}
+
+function Test-ActiveHours {
+    <#
+      Windows Update active hours: whole hours 0-23, start and end differ, and
+      Windows accepts at most 18 hours, which leaves a window for restarts.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][int]$Start, [Parameter(Mandatory)][int]$End)
+    if ($Start -lt 0 -or $Start -gt 23 -or $End -lt 0 -or $End -gt 23) { return $false }
+    $span = Get-ActiveHoursSpan -Start $Start -End $End
+    return ($span -ge 1 -and $span -le 18)
+}
+
+function Get-HealthCheckAction {
+    <#
+      Decides what the health-check task does on one run. Returns one of:
+        paused   setup, restore or "odoo-ctl stop" asked us to leave Odoo alone
+        missing  the Odoo service is not installed
+        ok       Odoo answers
+        start    the service is stopped (it crashed and Windows gave up restarting it)
+        wait     not answering yet, but starting, just started, or below the failure threshold
+        restart  not answering for Threshold checks in a row
+        backoff  too many restarts in the last hour; restarting again would not help
+    #>
+    [CmdletBinding()]
+    param(
+        [AllowEmptyString()][string]$ServiceStatus,
+        [bool]$HttpOk,
+        [int]$PreviousFailures = 0,
+        [bool]$Paused = $false,
+        [double]$ServiceUptimeMinutes = 999,
+        [int]$RestartsLastHour = 0,
+        [int]$Threshold = 2,
+        [double]$GraceMinutes = 5,
+        [int]$MaxRestartsPerHour = 3
+    )
+    if ($Paused) { return 'paused' }
+    if (-not $ServiceStatus) { return 'missing' }
+    if ($ServiceStatus -eq 'Running' -and $HttpOk) { return 'ok' }
+    if ($ServiceStatus -match 'Pending$') { return 'wait' }
+    if ($RestartsLastHour -ge $MaxRestartsPerHour) { return 'backoff' }
+    if ($ServiceStatus -eq 'Stopped') { return 'start' }
+    if ($ServiceUptimeMinutes -lt $GraceMinutes) { return 'wait' }
+    if (($PreviousFailures + 1) -ge $Threshold) { return 'restart' }
+    return 'wait'
+}
+
+function Get-AnswersProblems {
+    <#
+      Checks an answers file before it is shipped in a reseller package.
+      Returns a list of problems (empty when the file can install with no questions).
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][System.Collections.IDictionary]$Answers,
+        [Parameter(Mandatory)][string[]]$OdooVersions,
+        [string[]]$AppKeys = @(),
+        [string[]]$BundleKeys = @()
+    )
+    $problems = @()
+    $known = @('Root', 'Mode', 'OdooVersion', 'RamProfile', 'Ssd', 'PgPort', 'HttpPort', 'CompanyName', 'DbName',
+        'AdminLogin', 'AdminPassword', 'UiLanguage', 'Apps', 'OcaBundles', 'WithDemo', 'Defender', 'DisableSleep',
+        'MakeNetworkPrivate', 'Backup', 'ActiveHours', 'HealthCheck')
+    foreach ($k in $Answers.Keys) { if ($known -notcontains $k) { $problems += ('Unknown setting "{0}" (typo?).' -f $k) } }
+    if ($Answers.Contains('Root') -and $Answers.Root -notmatch '^[A-Za-z]:\\[^"<>|?*]*$') { $problems += 'Root must be a folder like C:\Odoo.' }
+    if ($Answers.Contains('Mode') -and @('prod', 'dev') -notcontains $Answers.Mode) { $problems += 'Mode must be "prod" or "dev".' }
+    if ($Answers.Contains('OdooVersion') -and $OdooVersions -notcontains $Answers.OdooVersion) {
+        $problems += ('OdooVersion must be one of: {0}.' -f ($OdooVersions -join ', '))
+    }
+    if ($Answers.Contains('RamProfile') -and @('4GB', '8GB', '16GB') -notcontains $Answers.RamProfile) { $problems += 'RamProfile must be 4GB, 8GB or 16GB.' }
+    if ($Answers.Contains('UiLanguage') -and @('ar_001', 'en_US') -notcontains $Answers.UiLanguage) { $problems += 'UiLanguage must be ar_001 or en_US.' }
+    if (-not $Answers.Contains('DbName') -or -not (Test-DatabaseName ([string]$Answers.DbName))) {
+        $problems += 'DbName is required: start with a letter, then letters, digits, _ . - only.'
+    }
+    if (-not $Answers.Contains('CompanyName') -or ([string]$Answers.CompanyName).Length -lt 2) { $problems += 'CompanyName is required.' }
+    if ($Answers.Contains('Apps')) {
+        foreach ($a in @($Answers.Apps)) { if ($AppKeys.Count -gt 0 -and $AppKeys -notcontains $a) { $problems += ('Unknown app "{0}".' -f $a) } }
+    }
+    if ($Answers.Contains('OcaBundles')) {
+        foreach ($b in @($Answers.OcaBundles)) { if ($BundleKeys.Count -gt 0 -and $BundleKeys -notcontains $b) { $problems += ('Unknown OCA bundle "{0}".' -f $b) } }
+    }
+    if ($Answers.Contains('Backup') -and $Answers.Backup -is [System.Collections.IDictionary] -and $Answers.Backup.Enabled) {
+        $b = $Answers.Backup
+        if (-not $b.Contains('Dir') -or [string]$b.Dir -notmatch '^[A-Za-z]:\\') { $problems += 'Backup.Dir must be a folder like D:\OdooBackups when backups are enabled.' }
+        if ($b.Contains('Time') -and [string]$b.Time -notmatch '^([01]\d|2[0-3]):[0-5]\d$') { $problems += 'Backup.Time must be HH:mm (24h).' }
+    }
+    if ($Answers.Contains('ActiveHours') -and $Answers.ActiveHours -is [System.Collections.IDictionary] -and $Answers.ActiveHours.Enabled) {
+        $h = $Answers.ActiveHours
+        if (-not (Test-ActiveHours -Start ([int]$h.Start) -End ([int]$h.End))) {
+            $problems += 'ActiveHours Start/End must be hours 0-23, at most 18 hours apart.'
+        }
+    }
+    return $problems
+}
+
+function Get-PreUpdateDatabaseName {
+    <# Name of the database copy kept while "Update Odoo" runs. PostgreSQL names are at most 63 bytes. #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$DbName)
+    $suffix = '_preupdate'
+    $max = 63 - $suffix.Length
+    if ($DbName.Length -gt $max) { $DbName = $DbName.Substring(0, $max) }
+    return $DbName + $suffix
+}
+
+function Get-UpdateFreeSpaceNeededMB {
+    <#
+      Disk space "Update Odoo" needs on the install drive: a copy of the database,
+      attachments and Python environment for rollback, the new source trees, the
+      pre-update backup when it is written to the same drive, and 1 GB of headroom.
+    #>
+    [CmdletBinding()]
+    param(
+        [double]$DatabaseMB = 0,
+        [double]$FilestoreMB = 0,
+        [double]$VenvMB = 0,
+        [double]$NewSourceMB = 0,
+        [bool]$BackupOnSameDrive = $false
+    )
+    $need = $DatabaseMB + $FilestoreMB + $VenvMB + $NewSourceMB + 1024
+    if ($BackupOnSameDrive) { $need += $DatabaseMB + $FilestoreMB }
+    return [int][Math]::Ceiling($need)
 }
 
 function Get-InstallPaths {
