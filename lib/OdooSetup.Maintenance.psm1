@@ -162,7 +162,8 @@ function Invoke-OdooUninstall {
     $exe = Join-Path $Paths.Tools 'odoo-service.exe'
     if (Get-Service -Name (Get-OdooServiceName) -ErrorAction SilentlyContinue) {
         Stop-ServiceSafe -Name (Get-OdooServiceName)
-        if (Test-Path $exe) { & $exe uninstall | Out-Null } else { & sc.exe delete (Get-OdooServiceName) | Out-Null }
+        if (Test-Path $exe) { Invoke-Tool -FilePath $exe -ArgumentList @('uninstall') | Out-Null }
+        else { Invoke-Tool -FilePath 'sc.exe' -ArgumentList @('delete', (Get-OdooServiceName)) | Out-Null }
         Write-Ok 'Odoo service removed'
     }
     if (Get-Service -Name (Get-PgServiceName) -ErrorAction SilentlyContinue) {
@@ -184,7 +185,8 @@ function Invoke-OdooUninstall {
 
     if (Read-YesNo -Prompt ('Remove program files (Python, PostgreSQL, Odoo source) from {0}?' -f $Paths.Root) -Default $true) {
         $pyInstaller = Get-ChildItem $Paths.Downloads -Filter 'python-*-amd64.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($pyInstaller) {
+        # An unpacked (NuGet) copy has no uninstaller; running the python.org one would remove another Python.
+        if ($pyInstaller -and -not (Test-Path (Join-Path $Paths.Python 'odoo-setup-nuget.txt'))) {
             Write-Info 'Uninstalling private Python...'
             try { Invoke-Native -FilePath $pyInstaller.FullName -ArgumentList @('/uninstall', '/quiet') -SuccessCodes @(0, 3010, 1605) | Out-Null }
             catch { Write-Warn 'Python uninstaller reported an error; removing files directly.' }

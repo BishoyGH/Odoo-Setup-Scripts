@@ -20,8 +20,8 @@ Or, in an Administrator PowerShell window:
 irm https://raw.githubusercontent.com/BishoyGH/Odoo-Setup-Scripts/main/bootstrap.ps1 | iex
 ```
 
-Running setup again opens a menu: **Install, Status, Back up now, Restore,
-Repair, Uninstall**.
+Running setup again opens a menu: **Install, Status, Update Odoo, Back up now,
+Restore, Repair, Uninstall**.
 
 ## What gets installed
 
@@ -103,6 +103,16 @@ Odoo's multi-process `workers` mode does not exist on Windows, so Odoo runs
 threaded; the tuning focuses on PostgreSQL and the OS. For more than about
 25 concurrent users, use a Linux server.
 
+### Startup time
+
+Measured by the Windows end-to-end workflow (Odoo 19, accounting and sales
+installed, 4 vCPU / 16 GB / SSD runner): from starting the stopped services
+to the login page answering takes **about 3 seconds** (3.0-3.1 s over three
+runs). That run has a warm disk cache. On a client PC right after power-on,
+Windows itself and cold disk reads add to this, so estimate roughly 5-15 s
+after Windows has started its services on an 8 GB SSD PC, and noticeably
+more on a 4 GB HDD PC (not measured yet; see TASKS.md).
+
 ## Backups
 
 When enabled (production), setup lists your drives and recommends one that is
@@ -118,6 +128,24 @@ format as Odoo's own database manager, so it can also be restored from
 * Back up now: setup menu, or `C:\Odoo\tools\odoo-ctl.ps1 backup`
 * Restore: setup menu, **Restore from a backup**
 * Log: `C:\Odoo\logs\backup.log`
+
+## Updating Odoo
+
+Setup menu, **Update Odoo** (or `setup.ps1 -Action Update`) installs the latest
+bug fixes for the installed Odoo version and community add-ons:
+
+1. Downloads the new source while Odoo keeps running. If nothing changed
+   upstream it stops there.
+2. Checks free disk space, stops Odoo and takes a normal backup ZIP (kept).
+3. Keeps a copy of the database, attachments, Python environment and old
+   source for a fast rollback.
+4. Installs the new source and Python packages and runs `odoo-bin -u all`.
+5. Starts Odoo and checks the login page answers.
+
+If any step from 3 on fails, everything is put back as it was. If the PC is
+switched off during an update, the next **Update Odoo** undoes it first.
+Odoo is unavailable for about 10-30 minutes. Moving to a new major version
+(for example 18.0 to 19.0) is not done here. Log: `C:\Odoo\logs\update_*.log`.
 
 ## Everyday commands
 
@@ -198,6 +226,12 @@ instead of travelling inside the ZIP.
 * All scripts target Windows PowerShell 5.1 and must stay ASCII-only.
 * CI (`.github/workflows/ci.yml`) runs PSScriptAnalyzer and Pester on Linux,
   only when code changes, with cached modules. A full Windows install test
-  (`windows-e2e.yml`) is available as a manual workflow.
+  (`windows-e2e.yml`, about 20 minutes with an empty download cache) is
+  available as a manual workflow. It also measures the startup time.
 
 Run the tests locally with `Invoke-Pester ./tests` and `./tests/Invoke-Lint.ps1`.
+
+`tests/Steps.Tests.ps1` unit-tests the Windows install steps on Linux with mocks.
+To keep a step testable, run executables through `Invoke-Native` (long installs,
+logged) or `Invoke-Tool` (short commands like `sc.exe`, `icacls.exe`, `psql.exe`),
+never with a bare `& tool.exe`, so a test can mock the call.

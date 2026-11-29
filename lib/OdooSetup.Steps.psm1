@@ -108,15 +108,54 @@ function Install-VCRedist {
 function Test-Python {
     param([Parameter(Mandatory)][System.Collections.IDictionary]$Paths, [Parameter(Mandatory)][string]$Version)
     if (-not (Test-Path $Paths.PythonExe)) { return $false }
-    $ErrorActionPreference = 'Continue'
-    $v = (& $Paths.PythonExe -c 'import platform; print(platform.python_version())' 2>$null)
-    return ($v -eq $Version)
+    $r = Invoke-Tool -FilePath $Paths.PythonExe -ArgumentList @('-c', 'import platform; print(platform.python_version())')
+    return ($r.ExitCode -eq 0 -and @($r.Output)[0] -eq $Version)
+}
+
+function Get-RegisteredPythonPath {
+    <#
+      Returns the folder of a Python with the same major.minor version that the
+      python.org installer already registered on this PC, or $null. The
+      installer cannot put a second copy of the same 3.x side by side: it
+      modifies or upgrades the registered one and ignores TargetDir.
+    #>
+    param([Parameter(Mandatory)][string]$Version)
+    $minor = ($Version -split '\.')[0..1] -join '.'
+    foreach ($hive in @('HKLM:', 'HKCU:')) {
+        $key = '{0}\SOFTWARE\Python\PythonCore\{1}\InstallPath' -f $hive, $minor
+        $item = Get-ItemProperty -Path $key -ErrorAction SilentlyContinue
+        if ($item -and $item.'(default)') { return $item.'(default)'.TrimEnd('\') }
+    }
+    return $null
+}
+
+function Install-PythonFromNuGet {
+    <# Unpacks the official python.org NuGet package: a full Python with no registry entries or uninstaller. #>
+    param([Parameter(Mandatory)][System.Collections.IDictionary]$Paths, [Parameter(Mandatory)][System.Collections.IDictionary]$Components)
+    $c = $Components.Python
+    $pkg = Invoke-Download -Url $c.NuGetUrl -Destination (Join-Path $Paths.Downloads ('python.{0}.nupkg' -f $c.Version)) -Sha256 $c.NuGetSha256
+    $tmp = Join-Path $Paths.Downloads 'python-nuget'
+    if (Test-Path $tmp) { Remove-Item $tmp -Recurse -Force }
+    Expand-Zip -Path $pkg -Destination $tmp
+    if (-not (Test-Path (Join-Path $tmp 'tools\python.exe'))) { throw ('The Python package {0} has no tools\python.exe' -f $pkg) }
+    if (Test-Path $Paths.Python) { Remove-Item $Paths.Python -Recurse -Force }
+    Move-Item -Path (Join-Path $tmp 'tools') -Destination $Paths.Python
+    Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
+    # Marks this copy as unpacked, so Uninstall never runs the python.org
+    # uninstaller (that would remove the other Python on this PC).
+    Set-Content -Path (Join-Path $Paths.Python 'odoo-setup-nuget.txt') -Value $c.Version -Encoding ASCII
 }
 
 function Install-Python {
     [CmdletBinding()]
     param([Parameter(Mandatory)][System.Collections.IDictionary]$Paths, [Parameter(Mandatory)][System.Collections.IDictionary]$Components)
     $c = $Components.Python
+    $existing = Get-RegisteredPythonPath -Version $c.Version
+    if ($existing -and ($existing -ne $Paths.Python.TrimEnd('\'))) {
+        Write-Info ('Python {0} is already installed at {1}; leaving it alone and unpacking a private copy to {2}' -f (($c.Version -split '\.')[0..1] -join '.'), $existing, $Paths.Python)
+        Install-PythonFromNuGet -Paths $Paths -Components $Components
+        return
+    }
     $exe = Invoke-Download -Url $c.Url -Destination (Join-Path $Paths.Downloads (Get-CachedFileName $c.Url)) -Sha256 $c.Sha256
     Write-Info ('Installing private Python {0} to {1}' -f $c.Version, $Paths.Python)
     $installArgs = @(
@@ -126,7 +165,8 @@ function Install-Python {
     )
     Invoke-Native -FilePath $exe -ArgumentList $installArgs -SuccessCodes @(0, 3010) | Out-Null
     if (-not (Test-Path $Paths.PythonExe)) {
-        throw ('Python was not installed to {0}. If this Python version is already installed elsewhere, uninstall it first.' -f $Paths.Python)
+        Write-Warn ('The Python installer did not use {0}; unpacking a private copy instead.' -f $Paths.Python)
+        Install-PythonFromNuGet -Paths $Paths -Components $Components
     }
 }
 
@@ -194,8 +234,8 @@ function Install-PgService {
             'register', '-N', $script:PgServiceName, '-U', ('"{0}"' -f (Get-NetworkServiceAccountName)),
             '-D', ('"{0}"' -f $Paths.PgData), '-S', 'auto'
         ) | Out-Null
-        & sc.exe description $script:PgServiceName 'PostgreSQL database for Odoo (Odoo-Setup-Scripts)' | Out-Null
-        & sc.exe failure $script:PgServiceName reset= 3600 actions= restart/10000/restart/30000/restart/60000 | Out-Null
+        Invoke-Tool -FilePath 'sc.exe' -ArgumentList @('description', $script:PgServiceName, 'PostgreSQL database for Odoo (Odoo-Setup-Scripts)') | Out-Null
+        Invoke-Tool -FilePath 'sc.exe' -ArgumentList @('failure', $script:PgServiceName, 'reset=', '3600', 'actions=', 'restart/10000/restart/30000/restart/60000') | Out-Null
     }
     Start-ServiceSafe -Name $script:PgServiceName
     if (-not (Wait-TcpPort -Port $Port -TimeoutSeconds 60)) {
@@ -235,11 +275,12 @@ function Invoke-Psql {
     )
     $old = $env:PGPASSWORD
     $env:PGPASSWORD = $Password
-    $ErrorActionPreference = 'Continue'   # psql notices on stderr must not throw
     try {
-        $out = & (Join-Path $Paths.PgBin 'psql.exe') -h 127.0.0.1 -p $Port -U $User -d $Database -v ON_ERROR_STOP=1 -tAc $Sql 2>&1
-        if ($LASTEXITCODE -ne 0) { throw ('psql failed: {0}' -f ($out -join ' ')) }
-        return (($out | Out-String).Trim())
+        # Invoke-Tool keeps psql notices on stderr from throwing.
+        $r = Invoke-Tool -FilePath (Join-Path $Paths.PgBin 'psql.exe') -ArgumentList @(
+            '-h', '127.0.0.1', '-p', [string]$Port, '-U', $User, '-d', $Database, '-v', 'ON_ERROR_STOP=1', '-tAc', $Sql)
+        if ($r.ExitCode -ne 0) { throw ('psql failed: {0}' -f ($r.Output -join ' ')) }
+        return (($r.Output | Out-String).Trim())
     }
     finally { $env:PGPASSWORD = $old }
 }
@@ -479,7 +520,9 @@ function Invoke-OdooBin {
         [Parameter(Mandatory)][string]$LogName,
         [string]$StdinFile = ''
     )
-    $all = @(('"{0}"' -f $Paths.OdooBin)) + $OdooArgs
+    # The launcher drops PG*/ODOO_* variables, which Odoo 19 would prefer over odoo.conf.
+    $launcher = Join-Path $PSScriptRoot '..\scripts\odoo-launch.py'
+    $all = @(('"{0}"' -f $launcher), ('"{0}"' -f $Paths.OdooBin)) + $OdooArgs
     if ($env:PATH -notlike ('*' + $Paths.WkhtmlBin + '*')) { $env:PATH = $Paths.WkhtmlBin + ';' + $Paths.PgBin + ';' + $env:PATH }
     $env:PYTHONUTF8 = '1'
     Invoke-Native -FilePath $Paths.VenvPython -ArgumentList $all -WorkingDirectory $Paths.OdooSrc `
@@ -537,7 +580,7 @@ function Install-OdooModules {
         [Parameter(Mandatory)][System.Collections.IDictionary]$Settings,
         [Parameter(Mandatory)][AllowEmptyCollection()][string[]]$Modules
     )
-    $available = Get-AvailableModules -AddonsPath (Get-AddonsPathList $Paths)
+    $available = @(Get-AvailableModules -AddonsPath (Get-AddonsPathList $Paths))
     $split = Split-ModulesByAvailability -Modules $Modules -AvailableModules $available
     foreach ($m in $split.Missing) { Write-Warn ('Module {0} is not available for Odoo {1}, skipped.' -f $m, $Settings.OdooVersion) }
     if ($split.Present.Count -eq 0) { Write-Skip 'No modules to install.'; return }
@@ -570,13 +613,17 @@ function Install-OdooService {
 
     if (Get-Service -Name $script:OdooServiceName -ErrorAction SilentlyContinue) {
         Stop-ServiceSafe -Name $script:OdooServiceName
-        if (Test-Path $exe) { & $exe uninstall | Out-Null } else { & sc.exe delete $script:OdooServiceName | Out-Null }
+        if (Test-Path $exe) { Invoke-Tool -FilePath $exe -ArgumentList @('uninstall') | Out-Null }
+        else { Invoke-Tool -FilePath 'sc.exe' -ArgumentList @('delete', $script:OdooServiceName) | Out-Null }
         Start-Sleep -Seconds 2
     }
     Copy-Item $winsw $exe -Force
+    $launcher = Join-Path $Paths.Tools 'odoo-launch.py'
+    Copy-Item (Join-Path $PSScriptRoot '..\scripts\odoo-launch.py') $launcher -Force
 
     $pathValue = ConvertTo-XmlText ($Paths.WkhtmlBin + ';' + $Paths.PgBin + ';%PATH%')
     $arguments = Get-OdooServiceArguments -OdooBin $Paths.OdooBin -ConfigFile $Paths.OdooConf -Mode $Settings.Mode
+    $arguments = '"{0}" {1}' -f $launcher, $arguments
     $content = @"
 <service>
   <id>$($script:OdooServiceName)</id>
@@ -610,8 +657,8 @@ function Install-OdooService {
 
     $startType = 'demand'
     if ($Settings.Mode -eq 'prod') { $startType = 'auto' }   # starts right after PostgreSQL, before anyone logs in
-    & sc.exe config $script:OdooServiceName start= $startType | Out-Null
-    & sc.exe config $script:OdooServiceName depend= $script:PgServiceName | Out-Null
+    Invoke-Tool -FilePath 'sc.exe' -ArgumentList @('config', $script:OdooServiceName, 'start=', $startType) | Out-Null
+    Invoke-Tool -FilePath 'sc.exe' -ArgumentList @('config', $script:OdooServiceName, 'depend=', $script:PgServiceName) | Out-Null
 
     Start-ServiceSafe -Name $script:OdooServiceName
     Write-Info 'Waiting for Odoo to answer...'
@@ -666,8 +713,8 @@ function Set-DefenderExclusions {
 }
 
 function Disable-SleepOnAC {
-    & powercfg.exe /change standby-timeout-ac 0 | Out-Null
-    & powercfg.exe /change hibernate-timeout-ac 0 | Out-Null
+    Invoke-Tool -FilePath 'powercfg.exe' -ArgumentList @('/change', 'standby-timeout-ac', '0') | Out-Null
+    Invoke-Tool -FilePath 'powercfg.exe' -ArgumentList @('/change', 'hibernate-timeout-ac', '0') | Out-Null
 }
 
 function New-OdooShortcut {

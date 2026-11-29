@@ -79,7 +79,7 @@ Progress tracker for the plan in [docs/PLAN.md](docs/PLAN.md).
 > Phase 9 in docs/PLAN.md is the Windows verification in Phase 7 above. Do it first.
 
 ## Phase 10: Logic updates
-- [ ] "Update Odoo" action: backup, refresh source, `-u all`, roll back on failure
+- [x] "Update Odoo" action: backup, refresh source, `-u all`, roll back on failure
 - [ ] Second backup copy (USB or network share)
 - [ ] Weekly automatic test-restore of the latest backup
 - [ ] Free-space check before backup
@@ -92,6 +92,7 @@ Progress tracker for the plan in [docs/PLAN.md](docs/PLAN.md).
 
 ## Phase 10b: Client-ready deployment (from "does the client need to run anything?")
 - [x] Production service starts at boot without delay (was "delayed start", about 2 minutes later)
+- [x] Windows end-to-end run passes on a real Windows runner; service start to login page measured at about 3 s (4 vCPU, 16 GB, SSD, warm cache)
 - [ ] Measure boot-to-login-page time on a 4 GB HDD and an 8 GB SSD PC, document it
 - [x] Set Windows Update active hours to business hours so updates never reboot mid-day
 - [x] Optional reseller package: one ZIP + answers file, runs with no questions
@@ -109,9 +110,9 @@ Progress tracker for the plan in [docs/PLAN.md](docs/PLAN.md).
 - [ ] Steps as a data table with one runner loop
 - [ ] Split `OdooSetup.Steps.psm1` into focused modules with explicit exports
 - [ ] Validate answers files (`Test-SetupSettings`)
-- [ ] Wrap native calls so install steps can be unit-tested with mocks
+- [x] Wrap native calls so install steps can be unit-tested with mocks (`Invoke-Tool`)
 
 ## Phase 13: CI and releases
-- [ ] Pester mock tests for install steps (Linux runner)
+- [x] Pester mock tests for install steps (Linux runner, `tests/Steps.Tests.ps1`)
 - [ ] Tag-only release workflow publishing a zip; bootstrap uses releases
 - [ ] Dependabot for GitHub Actions (monthly)
